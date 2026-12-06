@@ -219,7 +219,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             return "…"
         case .activeLowOrDegraded(let rate):
             return rate <= 16_000 ? "16k" : "24k"
-        case .off, .noSupportedDevice, .pausedForIdleOrLock, .blockedByBluetoothHID:
+        case .off, .noSupportedDevice, .waitingForOtherDevice, .pausedForIdleOrLock, .blockedByBluetoothHID:
             return nil
         }
     }
@@ -597,6 +597,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             item.title = L10n.text("Waiting for current mic session to pause…")
         } else if case .pendingAudioPause = controller.state {
             item.title = L10n.text("Pause playback briefly to switch to 48 kHz")
+        } else if case .waitingForOtherDevice = controller.state {
+            item.title = L10n.text("Switches when AirPods are back on this Mac")
         } else if case .activeLowOrDegraded(let rate) = controller.state, rate > 0 && rate <= 16_000 {
             item.title = L10n.text("Dropped to 16 kHz mono (Bluetooth HID interference)")
         } else if controller.prewarmMic && (controller.micAuthStatus == .denied || controller.micAuthStatus == .restricted) {
@@ -681,6 +683,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             return L10n.text("Pending Mic Idle")
         case .pendingAudioPause:
             return L10n.text("Pause audio for 48 kHz")
+        case .waitingForOtherDevice:
+            return L10n.text("In Use on Another Device")
         case .activeLowOrDegraded(let rate):
             return rate <= 16_000 ? L10n.text("Degraded (Mono)") : L10n.text("24 kHz Low Stereo")
         case .pausedForIdleOrLock(let reason):

@@ -22,6 +22,7 @@
 "Disconnect BT keyboard/mouse for 48 kHz" = "Disconnect BT keyboard/mouse for 48 kHz";
 "Waiting for current mic session to pause…" = "Waiting for current mic session to pause…";
 "Pause playback briefly to switch to 48 kHz" = "Pause playback briefly to switch to 48 kHz";
+"Switches when AirPods are back on this Mac" = "Switches when AirPods are back on this Mac";
 "Dropped to 16 kHz mono (Bluetooth HID interference)" = "Dropped to 16 kHz mono (Bluetooth HID interference)";
 "Open Microphone Privacy Settings…" = "Open Microphone Privacy Settings…";
 "Needed for Instant Mic (<100ms)" = "Needed for Instant Mic (<100ms)";
@@ -33,6 +34,7 @@
 "Turning Off…" = "Turning Off…";
 "Pending Mic Idle" = "Pending Mic Idle";
 "Pause audio for 48 kHz" = "Pause audio for 48 kHz";
+"In Use on Another Device" = "In Use on Another Device";
 "Degraded (Mono)" = "Degraded (Mono)";
 "24 kHz Low Stereo" = "24 kHz Low Stereo";
 "Off" = "Off";

@@ -16,6 +16,9 @@ enum AirbandModeState: Equatable {
     case pendingMicReset
     /// Output is playing; btfo=1 now would land in 24 kHz Low Stereo, so wait for a pause.
     case pendingAudioPause
+    /// Another device (an iPhone, say) owns the AirPods ('avcp' = 'hnet'). Engages on its own
+    /// once the route comes back to this Mac.
+    case waitingForOtherDevice
     case pausedForIdleOrLock(reason: String)
     /// The headset supports Stereo HFP but BTAudioHALPlugin reports `shal=0` because a Bluetooth
     /// keyboard/mouse/controller is connected. Re-engages on its own once `shal` returns to 1.
@@ -37,6 +40,7 @@ enum AirbandModeState: Equatable {
             return L10n.text("Active")
         case .pendingMicReset: return L10n.text("Pending Mic Idle")
         case .pendingAudioPause: return L10n.text("Pause audio for 48 kHz")
+        case .waitingForOtherDevice: return L10n.text("In Use on Another Device")
         case .pausedForIdleOrLock(let reason): return L10n.format("Paused (%@)", L10n.text(reason))
         case .blockedByBluetoothHID: return L10n.text("Blocked by BT HID")
         }
@@ -54,8 +58,8 @@ enum AirbandModeState: Equatable {
         switch self {
         case .enabling, .activeHighStereo, .activeLowOrDegraded:
             return true
-        case .off, .disabling, .noSupportedDevice, .pendingMicReset, .pendingAudioPause, .pausedForIdleOrLock,
-             .blockedByBluetoothHID:
+        case .off, .disabling, .noSupportedDevice, .pendingMicReset, .pendingAudioPause, .waitingForOtherDevice,
+             .pausedForIdleOrLock, .blockedByBluetoothHID:
             return false
         }
     }
@@ -408,6 +412,9 @@ final class AirbandController {
     /// Waiting for output playback to stop before btfo=1.
     private var pendingAudioPauseDeviceID: AudioDeviceID = 0
     private var audioPauseRecheck: Task<Void, Never>?
+    /// Another device owns this headset ('hnet'); engage once the route comes back.
+    private var routedElsewhereDeviceID: AudioDeviceID = 0
+    private var routedElsewhereRecheck: Task<Void, Never>?
     /// InputKeeper was skipped because 'avcp' hadn't reached 'tsco'; start it once discovery sees 'tsco'.
     private var keeperDeferredUntilSCO = false
     private var lateKeeperAttempts = 0
@@ -793,6 +800,25 @@ final class AirbandController {
         }
         let outputID = headset.outputDeviceID
 
+        // Another device owns the AirPods: btfo=1 can't take effect, and holding the link here
+        // only gets in that device's way. Release, and engage again once the route comes back.
+        if headset.isRoutedElsewhere {
+            if activeBtfoDeviceID == outputID && !engageInFlight {
+                disengage(reason: "another device took over the AirPods")
+            }
+            if activeBtfoDeviceID != outputID {
+                markRoutedElsewhere(headset)
+            }
+            recomputeState()
+            return
+        }
+        if routedElsewhereDeviceID != 0 {
+            if routedElsewhereDeviceID == outputID {
+                EventLog.shared.log("\(headset.name) is back on this Mac (\(headset.profileLabel))")
+            }
+            clearRoutedElsewhere()
+        }
+
         // Another app's mic session holds 'tsco'; btfo=1 waits until it drops back to A2DP ('tacl')
         // or the external input stops running.
         if pendingDeviceID == outputID {
@@ -935,6 +961,7 @@ final class AirbandController {
         pendingSawActiveInput = false
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
+        clearRoutedElsewhere()
         if isEnabled {
             lowStereoRecoveryUsed = false
             engageIfPossible()
@@ -986,6 +1013,12 @@ final class AirbandController {
         // Release any previous device first; the engine runs the release before this engage.
         if activeBtfoDeviceID != 0 {
             disengage(reason: "switching devices")
+        }
+
+        if headset.isRoutedElsewhere {
+            markRoutedElsewhere(headset)
+            recomputeState()
+            return
         }
 
         let requiresIdleOutput = needsIdleOutput(for: headset)
@@ -1077,6 +1110,13 @@ final class AirbandController {
             pendingSawActiveInput = selectedHeadset?.outputDeviceID == outputID && selectedHeadset?.isInputRunning == true
             EventLog.shared.log("Device \(outputID) is already in SCO; waiting for A2DP before setting btfo=1")
             refreshDevices()
+        case .routedElsewhere:
+            activeBtfoDeviceID = 0
+            activeInputDeviceID = 0
+            if let headset = selectedHeadset, headset.outputDeviceID == outputID {
+                markRoutedElsewhere(headset)
+            }
+            refreshDevices()
         case .failed(let status):
             activeBtfoDeviceID = 0
             activeInputDeviceID = 0
@@ -1093,6 +1133,7 @@ final class AirbandController {
         pendingSawActiveInput = false
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
+        clearRoutedElsewhere()
         keeperDeferredUntilSCO = false
         keeperStartInFlight = false
         engageInFlight = false
@@ -1206,6 +1247,47 @@ final class AirbandController {
         audioPauseRecheck = nil
     }
 
+    // MARK: - Another device owns the AirPods
+
+    private func markRoutedElsewhere(_ headset: BluetoothHeadsetDevice) {
+        pendingDeviceID = 0
+        pendingAudioPauseDeviceID = 0
+        cancelAudioPauseRecheck()
+        if routedElsewhereDeviceID != headset.outputDeviceID {
+            EventLog.shared.log(
+                "Another device owns \(headset.name) ('avcp' = 'hnet'); holding off btfo=1 until the route comes back to this Mac"
+            )
+        }
+        routedElsewhereDeviceID = headset.outputDeviceID
+        scheduleRoutedElsewhereRecheck()
+    }
+
+    private func clearRoutedElsewhere() {
+        routedElsewhereDeviceID = 0
+        routedElsewhereRecheck?.cancel()
+        routedElsewhereRecheck = nil
+    }
+
+    /// The route coming back from another device doesn't reliably fire a property listener,
+    /// so rescan on a slow timer while the AirPods are still visible here as 'hnet'.
+    private func scheduleRoutedElsewhereRecheck() {
+        guard routedElsewhereRecheck == nil else { return }
+        let interval = timing.routedElsewhereRecheckInterval
+        routedElsewhereRecheck = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                guard self.routedElsewhereDeviceID != 0,
+                      self.selectedHeadset?.outputDeviceID == self.routedElsewhereDeviceID
+                else {
+                    self.routedElsewhereRecheck = nil
+                    return
+                }
+                self.refreshDevices()
+            }
+        }
+    }
+
     /// If btfo=1 still landed in 24 kHz Low Stereo (output started between our check and Apple's),
     /// cycle once per enable: release -> wait for 'tacl' -> re-engage while output is idle.
     private func recoverFromLowStereoIfNeeded(_ headset: BluetoothHeadsetDevice) {
@@ -1273,6 +1355,11 @@ final class AirbandController {
 
         if isIdlePaused {
             state = .pausedForIdleOrLock(reason: idlePauseReason)
+            return
+        }
+
+        if routedElsewhereDeviceID == headset.outputDeviceID {
+            state = .waitingForOtherDevice
             return
         }
 

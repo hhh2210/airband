@@ -22,6 +22,7 @@
 "Disconnect BT keyboard/mouse for 48 kHz" = "断开蓝牙键盘/鼠标以使用 48 kHz";
 "Waiting for current mic session to pause…" = "正在等待当前麦克风会话暂停…";
 "Pause playback briefly to switch to 48 kHz" = "短暂暂停播放以切换到 48 kHz";
+"Switches when AirPods are back on this Mac" = "AirPods 回到这台 Mac 后自动切换";
 "Dropped to 16 kHz mono (Bluetooth HID interference)" = "已降至 16 kHz 单声道（蓝牙 HID 干扰）";
 "Open Microphone Privacy Settings…" = "打开麦克风隐私设置…";
 "Needed for Instant Mic (<100ms)" = "即时麦克风（<100 毫秒）需要此权限";
@@ -33,6 +34,7 @@
 "Turning Off…" = "正在关闭…";
 "Pending Mic Idle" = "等待麦克风空闲";
 "Pause audio for 48 kHz" = "暂停音频以使用 48 kHz";
+"In Use on Another Device" = "正在其他设备上使用";
 "Degraded (Mono)" = "已降级（单声道）";
 "24 kHz Low Stereo" = "24 kHz 低品质立体声";
 "Off" = "已关闭";

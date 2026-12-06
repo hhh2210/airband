@@ -184,6 +184,11 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
         currentProfileRaw == BluetoothAudioProfile.a2dp.rawValue
     }
 
+    /// Another device owns the audio route ('hnet'); Stereo HFP can't engage until it comes back.
+    var isRoutedElsewhere: Bool {
+        currentProfileRaw == BluetoothAudioProfile.routedElsewhere.rawValue
+    }
+
     var isDegradedMono: Bool {
         isInSCO && nominalSampleRate > 0 && nominalSampleRate <= 16_000.0
     }

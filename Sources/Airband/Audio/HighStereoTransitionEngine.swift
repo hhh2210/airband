@@ -30,6 +30,9 @@ struct HighStereoTimingConfig: Sendable {
     var audioPauseRecheckDelay: TimeInterval = 0.120
     /// Extra device rescans after an engage, to pick up the sample rate once the link settles.
     var postEngageRefreshDelays: [TimeInterval] = [0.35, 1.05]
+    /// While another device owns the AirPods ('hnet'), rescan this often: the route coming back
+    /// doesn't reliably fire a property listener.
+    var routedElsewhereRecheckInterval: TimeInterval = 2.0
 
     static let `default` = HighStereoTimingConfig()
 }
@@ -41,6 +44,8 @@ enum HighStereoEngageOutcome: Equatable, Sendable {
     case outputBusy
     /// The device is already in 'tsco' (another app's mic session); BTAudioHALPlugin would ignore btfo=1.
     case waitingForA2DP
+    /// Another device owns the AirPods ('hnet'); btfo=1 would be accepted but never reach 'tsco'. Nothing was sent.
+    case routedElsewhere
     case failed(OSStatus)
     /// A newer engage/disengage request superseded this one.
     case cancelled
@@ -227,6 +232,12 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
             }
         }
 
+        // Another device owns the route: the write is accepted but 'avcp' stays 'hnet' until the
+        // route comes back, which would leave us waiting on 'tsco' indefinitely.
+        if profile == BluetoothAudioProfile.routedElsewhere.rawValue {
+            return .routedElsewhere
+        }
+
         // BTUnifiedAudioDevice::SetFormat only sets mSCOFormatUpgradeStereo (48 kHz High Stereo)
         // when the virtual output device's IO count is 0. Otherwise SelectHFPCodec picks 24 kHz Low Stereo.
         let outputWasBusy = hardware.isRunningSomewhere(outputID)
@@ -313,8 +324,11 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
 
         if waitForA2DP {
             let backInA2DP = poll(interval: timing.a2dpPollInterval, timeout: timing.a2dpWaitTimeout) {
-                !self.hardware.isAlive(outputID)
-                    || self.hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.a2dp.rawValue
+                guard self.hardware.isAlive(outputID) else { return true }
+                let profile = self.hardware.currentAudioProfile(outputID)
+                // 'hnet' won't turn into 'tacl' until another device gives the route back.
+                return profile == BluetoothAudioProfile.a2dp.rawValue
+                    || profile == BluetoothAudioProfile.routedElsewhere.rawValue
             }
             if !backInA2DP {
                 EventLog.shared.log(

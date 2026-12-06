@@ -22,6 +22,7 @@
 "Disconnect BT keyboard/mouse for 48 kHz" = "48 kHz için Bluetooth klavye/fareyi ayırın";
 "Waiting for current mic session to pause…" = "Mikrofon kullanımının bitmesi bekleniyor…";
 "Pause playback briefly to switch to 48 kHz" = "48 kHz için sesi kısa süre duraklatın";
+"Switches when AirPods are back on this Mac" = "AirPods bu Mac'e döndüğünde geçiş yapar";
 "Dropped to 16 kHz mono (Bluetooth HID interference)" = "Bluetooth aygıtı nedeniyle 16 kHz monoya geçildi";
 "Open Microphone Privacy Settings…" = "Mikrofon Gizlilik Ayarlarını Aç…";
 "Needed for Instant Mic (<100ms)" = "Anında Mikrofon için izin gerekiyor";
@@ -33,6 +34,7 @@
 "Turning Off…" = "Kapatılıyor…";
 "Pending Mic Idle" = "Mikrofonun boşta kalması bekleniyor";
 "Pause audio for 48 kHz" = "48 kHz için sesi duraklatın";
+"In Use on Another Device" = "Başka bir cihazda kullanımda";
 "Degraded (Mono)" = "Düşük Kalite (Mono)";
 "24 kHz Low Stereo" = "24 kHz Düşük Kaliteli Stereo";
 "Off" = "Kapalı";

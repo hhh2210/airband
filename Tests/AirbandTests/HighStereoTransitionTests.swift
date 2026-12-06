@@ -372,6 +372,7 @@ final class HighStereoTransitionTests: XCTestCase {
         var timing = HighStereoTimingConfig.default
         timing.audioPauseRecheckDelay = 0.03
         timing.postEngageRefreshDelays = []
+        timing.routedElsewhereRecheckInterval = 0.05
         return timing
     }
 
@@ -699,6 +700,99 @@ final class HighStereoTransitionTests: XCTestCase {
         waitUntil("engaged once the AirPods are back") {
             controller.state == .activeHighStereo && controller.isKeeperHolding
         }
+    }
+
+    // AirPods reconnect while an iPhone owns them: 'avcp' reads 'hnet', and btfo=1 would be accepted
+    // without ever reaching 'tsco', which used to leave the menu on "Switching…" until some unrelated
+    // property change happened to trigger a rescan.
+    func testWaitsWhileAnotherDeviceOwnsTheAirPodsThenEngagesWhenTheyComeBack() {
+        hardware.setRoutedElsewhere(true)
+        let controller = makeController()
+
+        controller.isEnabled = true
+        waitUntil("waiting for the other device") { controller.state == .waitingForOtherDevice }
+        XCTAssertEqual(controller.state.badgeText, L10n.text("In Use on Another Device"))
+        XCTAssertFalse(controller.state.isTransitioning)
+        spin(0.3)
+        XCTAssertEqual(hardware.btfoWrites, [])
+
+        // The route coming back fires no listener; the slow recheck has to notice it.
+        hardware.setRoutedElsewhere(false, notify: false)
+        waitUntil("engaged once the AirPods are back") {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+        XCTAssertEqual(hardware.callsOnMainThread, [])
+    }
+
+    // The iPhone takes the AirPods while we're engaged and the Mac keeps a visible 'hnet' device.
+    func testAnotherDeviceTakingOverReleasesThenReengagesWhenTheAirPodsComeBack() {
+        let controller = makeController()
+        controller.isEnabled = true
+        waitUntil("engaged") { controller.state == .activeHighStereo && controller.isKeeperHolding }
+
+        hardware.setRoutedElsewhere(true)
+        waitUntil("let go for the other device") {
+            controller.state == .waitingForOtherDevice && !self.keeper.isHolding && self.hardware.btfoWrites == [1, 0]
+        }
+        let events = hardware.recordedEvents
+        guard let stop = index(of: "keeper.stop", in: events),
+              let release = index(of: "btfo=0", in: events, after: stop)
+        else {
+            return XCTFail("Unexpected transition order: \(events)")
+        }
+        XCTAssertLessThan(stop, release)
+
+        hardware.setRoutedElsewhere(false)
+        waitUntil("re-engaged") { controller.state == .activeHighStereo && controller.isKeeperHolding }
+        XCTAssertEqual(hardware.btfoWrites, [1, 0, 1])
+        XCTAssertFalse(hardware.recordedEvents.contains { $0.contains("ignored") })
+    }
+
+    // The route goes to another device right after btfo=1, before 'avcp' reaches 'tsco'.
+    func testLosingTheRouteMidEngageDoesNotStickOnSwitching() {
+        hardware.scoDelay = 0.3
+        let controller = makeController()
+
+        controller.isEnabled = true
+        waitUntil("btfo=1 sent") { self.hardware.btfoWrites == [1] }
+        hardware.setRoutedElsewhere(true)
+        waitUntil("waiting for the other device instead of Switching…") {
+            controller.state == .waitingForOtherDevice
+        }
+
+        hardware.setRoutedElsewhere(false, notify: false)
+        waitUntil("engaged once the AirPods are back") {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.profileName, "tsco")
+    }
+
+    func testEngineSendsNothingWhileAnotherDeviceOwnsTheAirPods() {
+        hardware.setRoutedElsewhere(true)
+        let volume = StereoHFPVolumeController(hardware: hardware, config: Self.fastVolumeConfig)
+        let engine = HighStereoTransitionEngine(
+            hardware: hardware,
+            keeper: keeper,
+            volume: volume,
+            timing: Self.timing,
+            queue: DispatchQueue(label: "test.engine")
+        )
+        engine.noteRequest(generation: 1)
+
+        let done = expectation(description: "engage outcome")
+        engine.engage(
+            outputID: ScriptedHeadsetHardware.outputID,
+            inputID: ScriptedHeadsetHardware.inputID,
+            holdInput: true,
+            generation: 1
+        ) { outcome in
+            XCTAssertEqual(outcome, .routedElsewhere)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(hardware.btfoWrites, [])
+        XCTAssertFalse(keeper.isHolding)
     }
 
     func testLandingInLowStereoRecoversOnceWhenOutputIsIdle() {
