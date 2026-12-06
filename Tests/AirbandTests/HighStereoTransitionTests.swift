@@ -8,6 +8,8 @@ import XCTest
 /// - btfo=0 is ignored while the input shim still has IO running.
 /// - btfo=1 is ignored while already in 'tsco'.
 /// - 'avcp' changes asynchronously after btfo writes.
+/// - While another device owns the route ('hnet'), btfo writes are accepted but only take effect
+///   once the route comes back, and the return doesn't necessarily fire a listener.
 /// It also records any hardware call made on the main thread.
 final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked Sendable {
     static let outputID: AudioDeviceID = 200
@@ -18,6 +20,8 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
 
     private var profile: BluetoothAudioProfile = .a2dp
     private var btfoFormat: UInt32 = BluetoothAudioProperty.formatA2DP
+    /// The profile the route comes back in after another device lets go of it.
+    private var returnProfile: BluetoothAudioProfile = .a2dp
     private var sampleRate: Double = 48_000
     private var outputRunning = false
     private var inputRunning = false
@@ -103,6 +107,22 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         fireListeners()
     }
 
+    /// Another device (an iPhone) takes or gives back the AirPods' audio route. The Mac keeps a
+    /// visible device whose 'avcp' reads 'hnet'; pass `notify: false` for a return that fires no listener.
+    func setRoutedElsewhere(_ elsewhere: Bool, notify: Bool = true) {
+        lock.withLock {
+            if elsewhere {
+                if profile != .routedElsewhere { returnProfile = profile == .sco ? .sco : .a2dp }
+                profile = .routedElsewhere
+                events.append("avcp=hnet")
+            } else if profile == .routedElsewhere {
+                profile = returnProfile
+                events.append("avcp=\(BluetoothAudioProfile.fourCCString(profile.rawValue))")
+            }
+        }
+        if notify { fireListeners() }
+    }
+
     /// IO stops asynchronously after AudioDeviceStop, like the real input shim's IO count.
     func stopInputSoon() {
         linkQueue.asyncAfter(deadline: .now() + inputStopDelay) { [self] in
@@ -165,6 +185,16 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     func setBluetoothFormat(_ deviceID: AudioDeviceID, format: UInt32) -> OSStatus {
         touch("setBluetoothFormat")
         record("btfo=\(format)")
+        let routedElsewhere: Bool = lock.withLock {
+            guard profile == .routedElsewhere else { return false }
+            btfoFormat = format
+            returnProfile = format == BluetoothAudioProperty.formatStereoHFP ? .sco : .a2dp
+            return true
+        }
+        if routedElsewhere {
+            // Accepted, but 'avcp' stays 'hnet' until the route comes back.
+            return noErr
+        }
         if format == BluetoothAudioProperty.formatStereoHFP {
             let (sameFormat, alreadySCO, lowStereo): (Bool, Bool, Bool) = lock.withLock {
                 if btfoFormat == format { return (true, false, false) }
@@ -183,6 +213,11 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
             }
             linkQueue.asyncAfter(deadline: .now() + scoDelay) { [self] in
                 lock.withLock {
+                    // Another device took the route before the reconfigure finished.
+                    if profile == .routedElsewhere {
+                        returnProfile = .sco
+                        return
+                    }
                     profile = .sco
                     sampleRate = lowStereo ? 24_000 : 48_000
                     events.append("avcp=tsco")
@@ -205,6 +240,10 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
             }
             linkQueue.asyncAfter(deadline: .now() + a2dpDelay) { [self] in
                 lock.withLock {
+                    if profile == .routedElsewhere {
+                        returnProfile = .a2dp
+                        return
+                    }
                     profile = .a2dp
                     sampleRate = 48_000
                     events.append("avcp=tacl")
@@ -644,6 +683,22 @@ final class HighStereoTransitionTests: XCTestCase {
         waitUntil("keeper holding") { controller.isKeeperHolding }
         XCTAssertTrue(hardware.recordedEvents.contains("keeper.start(avcp=tsco)"))
         XCTAssertEqual(hardware.btfoWrites, [1])
+    }
+
+    // AirPods come back to this Mac while an iPhone still owns their route, so 'avcp' reads 'hnet'.
+    // btfo=1 is accepted but never reaches 'tsco', and the route coming back may fire no listener.
+    func testDoesNotStickOnSwitchingWhileAnotherDeviceOwnsTheAirPods() {
+        hardware.setRoutedElsewhere(true)
+        let controller = makeController()
+
+        controller.isEnabled = true
+        spin(2.0)
+        XCTAssertNotEqual(controller.state, .enabling, "stuck on \"Switching…\" while another device owns the AirPods")
+
+        hardware.setRoutedElsewhere(false, notify: false)
+        waitUntil("engaged once the AirPods are back") {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
     }
 
     func testLandingInLowStereoRecoversOnceWhenOutputIsIdle() {

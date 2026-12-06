@@ -37,6 +37,9 @@ enum BluetoothAudioProfile: UInt32, Equatable, Sendable {
     case leAudio = 0x746C_6561
     /// `'leca'` — LE Connected Audio
     case leConnectedAudio = 0x6C65_6361
+    /// `'hnet'` — still connected, but another device (an iPhone, say) owns the AirPods' audio
+    /// route. btfo=1 is accepted and has no effect until the route comes back to this Mac.
+    case routedElsewhere = 0x686E_6574
 
     var displayName: String {
         switch self {
@@ -44,6 +47,7 @@ enum BluetoothAudioProfile: UInt32, Equatable, Sendable {
         case .sco: return "Stereo HFP (tsco)"
         case .leAudio: return "LE Audio (tlea)"
         case .leConnectedAudio: return "LE Connected (leca)"
+        case .routedElsewhere: return "Another Device (hnet)"
         }
     }
 
