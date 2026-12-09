@@ -17,6 +17,7 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     private let linkQueue = DispatchQueue(label: "test.scriptedHeadset.link")
 
     private var profile: BluetoothAudioProfile = .a2dp
+    private var btfoFormat: UInt32 = BluetoothAudioProperty.formatA2DP
     private var sampleRate: Double = 48_000
     private var outputRunning = false
     private var inputRunning = false
@@ -165,11 +166,16 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         touch("setBluetoothFormat")
         record("btfo=\(format)")
         if format == BluetoothAudioProperty.formatStereoHFP {
-            let (alreadySCO, lowStereo): (Bool, Bool) = lock.withLock {
-                if profile == .sco { return (true, false) }
+            let (sameFormat, alreadySCO, lowStereo): (Bool, Bool, Bool) = lock.withLock {
+                if btfoFormat == format { return (true, false, false) }
+                btfoFormat = format
+                if profile == .sco { return (false, true, false) }
                 let forced = forcedLowStereoEngages > 0
                 if forced { forcedLowStereoEngages -= 1 }
-                return (false, (outputRunning && !busyEngageLandsHighStereo) || forced)
+                return (false, false, (outputRunning && !busyEngageLandsHighStereo) || forced)
+            }
+            if sameFormat {
+                return noErr
             }
             if alreadySCO {
                 record("btfo=1 ignored (already tsco)")
@@ -184,7 +190,16 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
                 fireListeners()
             }
         } else {
-            if lock.withLock({ inputRunning }) {
+            let (sameFormat, inputBusy): (Bool, Bool) = lock.withLock {
+                if btfoFormat == format { return (true, false) }
+                btfoFormat = format
+                return (false, inputRunning)
+            }
+            if sameFormat {
+                record("btfo=0 ignored (currFormat already 0)")
+                return noErr
+            }
+            if inputBusy {
                 record("btfo=0 ignored (input IO running)")
                 return noErr
             }
@@ -722,7 +737,7 @@ final class HighStereoTransitionTests: XCTestCase {
         waitUntil("cleared idle SCO and engaged High Stereo", timeout: 5) {
             controller.state == .activeHighStereo && controller.isKeeperHolding
         }
-        XCTAssertEqual(hardware.btfoWrites, [0, 1])
+        XCTAssertEqual(hardware.btfoWrites, [1, 0, 1])
         XCTAssertEqual(hardware.currentSampleRate, 48_000)
     }
 
@@ -744,6 +759,41 @@ final class HighStereoTransitionTests: XCTestCase {
         XCTAssertEqual(hardware.btfoWrites, [1])
     }
 
+    func testExternalMicEndingWithIdleLowSCOCyclesBtfoToBreakHangTimer() {
+        // After Battery Saver releases (btfo=0), currFormat is already 0 when an external app
+        // opens the mic into 24 kHz SCO. Once the external mic stops, a bare btfo=0 would be
+        // ignored by BTAudioHALPlugin; cycling btfo 1 -> 0 tears down eSCO immediately.
+        let controller = makeController()
+        controller.applyPreset(.batterySaver)
+        controller.isEnabled = true
+        waitUntil("engaged 48 kHz") { controller.state == .activeHighStereo && controller.isKeeperHolding }
+
+        let t0 = Date()
+        controller.evaluateIdleState(now: t0, userIdleSeconds: 5, externalMicActive: true)
+        controller.evaluateIdleState(now: t0.addingTimeInterval(16 * 60), userIdleSeconds: 5, externalMicActive: false)
+        waitUntil("paused in Mic Idle with btfo=0") {
+            controller.state == .pausedForIdleOrLock(reason: "Mic Idle") && self.hardware.profileName == "tacl"
+        }
+        XCTAssertEqual(hardware.btfoWrites, [1, 0])
+
+        // External mic opens directly into 24 kHz SCO while currFormat is still 0.
+        hardware.setInputRunning(true)
+        hardware.setProfile(.sco, sampleRate: 24_000)
+        controller.evaluateIdleState(now: t0.addingTimeInterval(17 * 60), userIdleSeconds: 1, externalMicActive: true)
+        waitUntil("parks in pendingMicReset while external mic runs") { controller.state == .pendingMicReset }
+        XCTAssertEqual(hardware.btfoWrites, [1, 0])
+
+        // External mic stops, but BTAudioHALPlugin holds idle 24 kHz SCO on its ~2s hang timer.
+        hardware.setInputRunning(false)
+        hardware.fireListeners()
+        waitUntil("breaks out of idle 24 kHz SCO and engages 48 kHz", timeout: 5) {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [1, 0, 1, 0, 1])
+        XCTAssertEqual(hardware.currentSampleRate, 48_000)
+        XCTAssertFalse(hardware.recordedEvents.contains("btfo=0 ignored (currFormat already 0)"))
+    }
+
     func testExternalMicEndingWithLatchedSCORetriesAndRecovers() {
         hardware.setProfile(.sco, sampleRate: 16_000)
         hardware.setInputRunning(true)
@@ -759,6 +809,6 @@ final class HighStereoTransitionTests: XCTestCase {
         waitUntil("recovers High Stereo once external mic stops", timeout: 5) {
             controller.state == .activeHighStereo && controller.isKeeperHolding
         }
-        XCTAssertEqual(hardware.btfoWrites, [0, 1])
+        XCTAssertEqual(hardware.btfoWrites, [1, 0, 1])
     }
 }

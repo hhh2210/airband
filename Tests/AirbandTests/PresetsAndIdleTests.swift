@@ -179,6 +179,63 @@ final class PresetsAndIdleTests: XCTestCase {
         XCTAssertEqual(hardware.btfoWrites.last, 1)
     }
 
+    func testBatterySaverResetsMicIdleWindowOnHeadsetReconnect() {
+        let controller = makeController()
+        controller.applyPreset(.batterySaver)
+        controller.isEnabled = true
+        waitUntil("engaged 48 kHz") { controller.state == .activeHighStereo }
+
+        // Seed an old mic timestamp (>15 min ago), then disconnect the headset before an idle tick fires.
+        let staleTime = Date().addingTimeInterval(-20 * 60)
+        controller.evaluateIdleState(now: staleTime, userIdleSeconds: 5, externalMicActive: true)
+
+        hardware.setConnected(false)
+        waitUntil("headset disconnected") { controller.state == .noSupportedDevice }
+
+        // Put AirPods back on: reconnect should reset the 15-min mic window so the next idle tick
+        // does not drop back to Mic Idle seconds later.
+        hardware.setConnected(true)
+        waitUntil("re-engaged 48 kHz on reconnect") { controller.state == .activeHighStereo }
+
+        controller.evaluateIdleState(now: Date().addingTimeInterval(15), userIdleSeconds: 5, externalMicActive: false)
+        XCTAssertEqual(controller.state, .activeHighStereo)
+
+        // After a full 15 min without mic use, it pauses to Mic Idle as expected.
+        controller.evaluateIdleState(now: Date().addingTimeInterval(16 * 60), userIdleSeconds: 5, externalMicActive: false)
+        waitUntil("paused for mic idle after fresh window") {
+            controller.state == .pausedForIdleOrLock(reason: "Mic Idle")
+        }
+
+        // Disconnecting while in Mic Idle and putting AirPods back on wakes into a fresh window too.
+        hardware.setConnected(false)
+        waitUntil("disconnected from mic idle") { controller.state == .noSupportedDevice }
+        hardware.setConnected(true)
+        waitUntil("woke from Mic Idle on reconnect") { controller.state == .activeHighStereo }
+    }
+
+    func testBatterySaverResetsMicIdleWindowOnSystemWake() {
+        let controller = makeController()
+        controller.applyPreset(.batterySaver)
+        controller.isEnabled = true
+        waitUntil("engaged 48 kHz") { controller.state == .activeHighStereo }
+
+        let sleepStart = Date()
+        controller.evaluateIdleState(now: sleepStart, userIdleSeconds: 5, externalMicActive: true)
+
+        let wakeTime = sleepStart.addingTimeInterval(2 * 60 * 60)
+        controller.handleSystemDidWake(now: wakeTime)
+
+        // 30s after wake should stay active in High Stereo, not drop immediately on the stale pre-sleep timestamp.
+        controller.evaluateIdleState(now: wakeTime.addingTimeInterval(30), userIdleSeconds: 5, externalMicActive: false)
+        XCTAssertEqual(controller.state, .activeHighStereo)
+
+        // 16 min after wake with no mic activity drops to Mic Idle.
+        controller.evaluateIdleState(now: wakeTime.addingTimeInterval(16 * 60), userIdleSeconds: 5, externalMicActive: false)
+        waitUntil("paused for mic idle after wake window") {
+            controller.state == .pausedForIdleOrLock(reason: "Mic Idle")
+        }
+    }
+
     func testOnboardingWindowInstantiatesAllStepsAndDeviceStates() {
         hardware.name = "AirPods Pro"
         let controller = makeController()
