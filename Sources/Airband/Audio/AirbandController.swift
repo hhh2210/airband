@@ -744,6 +744,17 @@ final class AirbandController {
         handleHIDBlocking()
 
         if idlePauseMode == .micActivity && isEnabled {
+            if let headset = selectedHeadset,
+               headset.canUseStereoHFP,
+               newlyConnected.contains(headset.outputUID) {
+                lastExternalMicActivityDate = Date()
+                pendingMicIdleRelease = false
+                if isIdlePaused {
+                    EventLog.shared.log("Headset \(headset.name) connected; waking from Mic Idle")
+                    isIdlePaused = false
+                    idlePauseReason = "Idle"
+                }
+            }
             if lastKnownExternalMicActive {
                 lastExternalMicActivityDate = Date()
                 pendingMicIdleRelease = false
@@ -1334,7 +1345,7 @@ final class AirbandController {
             ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.isSleeping = false
+                    self.handleSystemDidWake()
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     // Device IDs can change across sleep; the fresh scan re-engages if enabled.
                     self.refreshDevices()
@@ -1369,6 +1380,18 @@ final class AirbandController {
                 }
             }
         )
+    }
+
+    func handleSystemDidWake(now: Date = Date()) {
+        isSleeping = false
+        if idlePauseMode == .micActivity {
+            lastExternalMicActivityDate = now
+            pendingMicIdleRelease = false
+            if isIdlePaused {
+                isIdlePaused = false
+                idlePauseReason = "Idle"
+            }
+        }
     }
 
     private func startIdleTimer() {
