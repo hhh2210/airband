@@ -795,16 +795,26 @@ final class AirbandController {
         guard isEnabled, !isPausedForSystemEvent,
               let headset = selectedHeadset, headset.canUseStereoHFP
         else {
+            // Engaging isn't possible right now, so stop polling for the route. Unlock, wake,
+            // re-enabling and `shal` recovery all rescan and re-arm the wait if it's still 'hnet'.
+            clearRoutedElsewhere()
             recomputeState()
             return
         }
         let outputID = headset.outputDeviceID
+        let waitingForThisHeadset = routedElsewhereDeviceID == outputID
 
         // Another device owns the AirPods: btfo=1 can't take effect, and holding the link here
-        // only gets in that device's way. Release, and engage again once the route comes back.
+        // only gets in that device's way. Release whatever we hold (this headset, or a previously
+        // selected one), and engage again once the route comes back.
         if headset.isRoutedElsewhere {
-            if activeBtfoDeviceID == outputID && !engageInFlight {
-                disengage(reason: "another device took over the AirPods")
+            let engagingThisHeadset = activeBtfoDeviceID == outputID && engageInFlight
+            if activeBtfoDeviceID != 0 && !engagingThisHeadset {
+                disengage(
+                    reason: activeBtfoDeviceID == outputID
+                        ? "another device took over the AirPods"
+                        : "switching devices"
+                )
             }
             if activeBtfoDeviceID != outputID {
                 markRoutedElsewhere(headset)
@@ -812,9 +822,21 @@ final class AirbandController {
             recomputeState()
             return
         }
+        // An unreadable 'avcp' doesn't mean the route came back; keep waiting (the recheck
+        // timer keeps running) until it reads a real profile.
+        if waitingForThisHeadset && headset.currentProfileRaw == nil {
+            recomputeState()
+            return
+        }
         if routedElsewhereDeviceID != 0 {
-            if routedElsewhereDeviceID == outputID {
+            if waitingForThisHeadset {
                 EventLog.shared.log("\(headset.name) is back on this Mac (\(public: headset.profileLabel))")
+                // The other device may have held the AirPods past the Battery Saver mic timeout;
+                // start a fresh idle window like a reconnect does.
+                if idlePauseMode == .micActivity {
+                    lastExternalMicActivityDate = Date()
+                    pendingMicIdleRelease = false
+                }
             }
             clearRoutedElsewhere()
         }
@@ -1278,7 +1300,9 @@ final class AirbandController {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 guard let self, !Task.isCancelled else { return }
                 guard self.routedElsewhereDeviceID != 0,
-                      self.selectedHeadset?.outputDeviceID == self.routedElsewhereDeviceID
+                      self.isEnabled, !self.isPausedForSystemEvent,
+                      let headset = self.selectedHeadset, headset.canUseStereoHFP,
+                      headset.outputDeviceID == self.routedElsewhereDeviceID
                 else {
                     self.routedElsewhereRecheck = nil
                     return

@@ -14,14 +14,22 @@ import XCTest
 final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked Sendable {
     static let outputID: AudioDeviceID = 200
     static let inputID: AudioDeviceID = 201
+    /// A second supported headset, present only after `connectOtherHeadset(profile:)`.
+    static let otherOutputID: AudioDeviceID = 300
 
     private let lock = NSLock()
     private let linkQueue = DispatchQueue(label: "test.scriptedHeadset.link")
 
     private var profile: BluetoothAudioProfile = .a2dp
     private var btfoFormat: UInt32 = BluetoothAudioProperty.formatA2DP
-    /// The profile the route comes back in after another device lets go of it.
+    /// The profile and rate the route comes back in after another device lets go of it.
     private var returnProfile: BluetoothAudioProfile = .a2dp
+    private var returnSampleRate: Double = 48_000
+    /// Bumped for every btfo write that changes the link, so a delayed reconfigure that a later
+    /// write superseded doesn't land on top of it.
+    private var linkChangeToken = 0
+    private var profileReadable = true
+    private var otherHeadsetProfile: BluetoothAudioProfile?
     private var sampleRate: Double = 48_000
     private var outputRunning = false
     private var inputRunning = false
@@ -45,6 +53,12 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     var forcedLowStereoEngages = 0
     var busyEngageLandsHighStereo = false
     var outputStartsAtNextIOCheck = false
+    /// Whether btfo writes made while 'hnet' take effect when the route comes back. What
+    /// BTAudioHALPlugin really does here is unverified, so tests run both ways.
+    var latchesFormatWhileRoutedElsewhere = true
+    /// Values returned, in order, by the next `currentAudioProfile` reads of the output device
+    /// (engine reads only; discovery builds its snapshot directly). Then live state again.
+    var scriptedProfileReads: [UInt32?] = []
 
     // MARK: Test controls and inspection
 
@@ -112,15 +126,31 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     func setRoutedElsewhere(_ elsewhere: Bool, notify: Bool = true) {
         lock.withLock {
             if elsewhere {
-                if profile != .routedElsewhere { returnProfile = profile == .sco ? .sco : .a2dp }
+                if profile != .routedElsewhere {
+                    returnProfile = profile == .sco ? .sco : .a2dp
+                    returnSampleRate = sampleRate
+                }
                 profile = .routedElsewhere
                 events.append("avcp=hnet")
             } else if profile == .routedElsewhere {
                 profile = returnProfile
+                sampleRate = returnSampleRate
                 events.append("avcp=\(BluetoothAudioProfile.fourCCString(profile.rawValue))")
             }
         }
         if notify { fireListeners() }
+    }
+
+    /// `'avcp'` can't be read (returns nil) while false.
+    func setProfileReadable(_ readable: Bool, notify: Bool = true) {
+        lock.withLock { profileReadable = readable }
+        if notify { fireListeners() }
+    }
+
+    /// Adds a second supported headset to discovery, in the given profile.
+    func connectOtherHeadset(profile otherProfile: BluetoothAudioProfile) {
+        lock.withLock { otherHeadsetProfile = otherProfile }
+        fireListeners()
     }
 
     /// IO stops asynchronously after AudioDeviceStop, like the real input shim's IO count.
@@ -158,7 +188,13 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
             return true
         }
         if started { fireListeners() }
-        return lock.withLock { deviceID == Self.outputID ? outputRunning : inputRunning }
+        return lock.withLock {
+            switch deviceID {
+            case Self.outputID: return outputRunning
+            case Self.inputID: return inputRunning
+            default: return false
+            }
+        }
     }
 
     func transportType(_ deviceID: AudioDeviceID) -> UInt32? { touch("transportType"); return kAudioDeviceTransportTypeBluetooth }
@@ -168,7 +204,10 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         touch("deviceUID")
         return deviceID == Self.outputID ? "TEST:output" : "TEST:input"
     }
-    func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double { touch("nominalSampleRate"); return currentSampleRate }
+    func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double {
+        touch("nominalSampleRate")
+        return deviceID == Self.otherOutputID ? 48_000 : currentSampleRate
+    }
     func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int { touch("streamCount"); return 1 }
     func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID] { touch("relatedDevices"); return [Self.inputID] }
     func stereoHFPSupported(_ deviceID: AudioDeviceID) -> Bool { touch("stereoHFPSupported"); return true }
@@ -178,31 +217,58 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
 
     func currentAudioProfile(_ deviceID: AudioDeviceID) -> UInt32? {
         touch("currentAudioProfile")
-        return lock.withLock { profile.rawValue }
+        return lock.withLock {
+            if deviceID == Self.otherOutputID { return otherHeadsetProfile?.rawValue }
+            if deviceID == Self.outputID, !scriptedProfileReads.isEmpty {
+                return scriptedProfileReads.removeFirst()
+            }
+            return profileReadable ? profile.rawValue : nil
+        }
     }
 
     @discardableResult
     func setBluetoothFormat(_ deviceID: AudioDeviceID, format: UInt32) -> OSStatus {
         touch("setBluetoothFormat")
+        if deviceID == Self.otherOutputID {
+            record("btfo@other=\(format)")
+            return noErr
+        }
         record("btfo=\(format)")
         let routedElsewhere: Bool = lock.withLock {
             guard profile == .routedElsewhere else { return false }
+            // Accepted, but 'avcp' stays 'hnet' until the route comes back.
+            guard latchesFormatWhileRoutedElsewhere else {
+                events.append("btfo=\(format) not latched (hnet)")
+                return true
+            }
+            if btfoFormat == format { return true }
             btfoFormat = format
-            returnProfile = format == BluetoothAudioProperty.formatStereoHFP ? .sco : .a2dp
+            if format == BluetoothAudioProperty.formatA2DP && inputRunning {
+                events.append("btfo=0 ignored (input IO running)")
+                return true
+            }
+            linkChangeToken += 1
+            if format == BluetoothAudioProperty.formatStereoHFP {
+                returnProfile = .sco
+                returnSampleRate = (outputRunning && !busyEngageLandsHighStereo) ? 24_000 : 48_000
+            } else {
+                returnProfile = .a2dp
+                returnSampleRate = 48_000
+            }
             return true
         }
         if routedElsewhere {
-            // Accepted, but 'avcp' stays 'hnet' until the route comes back.
             return noErr
         }
         if format == BluetoothAudioProperty.formatStereoHFP {
-            let (sameFormat, alreadySCO, lowStereo): (Bool, Bool, Bool) = lock.withLock {
-                if btfoFormat == format { return (true, false, false) }
+            let (sameFormat, alreadySCO, lowStereo, token): (Bool, Bool, Bool, Int) = lock.withLock {
+                if btfoFormat == format { return (true, false, false, linkChangeToken) }
                 btfoFormat = format
-                if profile == .sco { return (false, true, false) }
+                if profile == .sco { return (false, true, false, linkChangeToken) }
                 let forced = forcedLowStereoEngages > 0
                 if forced { forcedLowStereoEngages -= 1 }
-                return (false, false, (outputRunning && !busyEngageLandsHighStereo) || forced)
+                linkChangeToken += 1
+                return (false, false, (outputRunning && !busyEngageLandsHighStereo) || forced, linkChangeToken)
             }
             if sameFormat {
                 return noErr
@@ -213,9 +279,12 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
             }
             linkQueue.asyncAfter(deadline: .now() + scoDelay) { [self] in
                 lock.withLock {
+                    // A later btfo write superseded this reconfigure.
+                    guard linkChangeToken == token else { return }
                     // Another device took the route before the reconfigure finished.
                     if profile == .routedElsewhere {
                         returnProfile = .sco
+                        returnSampleRate = lowStereo ? 24_000 : 48_000
                         return
                     }
                     profile = .sco
@@ -225,10 +294,12 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
                 fireListeners()
             }
         } else {
-            let (sameFormat, inputBusy): (Bool, Bool) = lock.withLock {
-                if btfoFormat == format { return (true, false) }
+            let (sameFormat, inputBusy, token): (Bool, Bool, Int) = lock.withLock {
+                if btfoFormat == format { return (true, false, linkChangeToken) }
                 btfoFormat = format
-                return (false, inputRunning)
+                if inputRunning { return (false, true, linkChangeToken) }
+                linkChangeToken += 1
+                return (false, false, linkChangeToken)
             }
             if sameFormat {
                 record("btfo=0 ignored (currFormat already 0)")
@@ -240,8 +311,10 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
             }
             linkQueue.asyncAfter(deadline: .now() + a2dpDelay) { [self] in
                 lock.withLock {
+                    guard linkChangeToken == token else { return }
                     if profile == .routedElsewhere {
                         returnProfile = .a2dp
+                        returnSampleRate = 48_000
                         return
                     }
                     profile = .a2dp
@@ -283,7 +356,7 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         return lock.withLock {
             discoveryCount += 1
             guard isConnected else { return [] }
-            return [BluetoothHeadsetDevice(
+            var found = [BluetoothHeadsetDevice(
                 outputDeviceID: Self.outputID,
                 inputDeviceID: inputPresent ? Self.inputID : nil,
                 name: name,
@@ -294,12 +367,32 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
                 stereoHFPAllowed: allowed,
                 stereoHFPEnabled: shen,
                 formatSettable: isStereoHFPSupported,
-                currentProfileRaw: profile.rawValue,
+                currentProfileRaw: profileReadable ? profile.rawValue : nil,
                 nominalSampleRate: sampleRate,
                 isOutputRunning: outputRunning,
                 isInputRunning: inputRunning,
                 isDefaultOutput: true
             )]
+            if let otherHeadsetProfile {
+                found.append(BluetoothHeadsetDevice(
+                    outputDeviceID: Self.otherOutputID,
+                    inputDeviceID: nil,
+                    name: "Other AirPods",
+                    outputUID: "TEST:other",
+                    modelUID: modelUID,
+                    transportType: kAudioDeviceTransportTypeBluetooth,
+                    stereoHFPSupported: true,
+                    stereoHFPAllowed: true,
+                    stereoHFPEnabled: true,
+                    formatSettable: true,
+                    currentProfileRaw: otherHeadsetProfile.rawValue,
+                    nominalSampleRate: 48_000,
+                    isOutputRunning: false,
+                    isInputRunning: false,
+                    isDefaultOutput: false
+                ))
+            }
+            return found
         }
     }
 }
@@ -959,5 +1052,172 @@ final class HighStereoTransitionTests: XCTestCase {
             controller.state == .activeHighStereo && controller.isKeeperHolding
         }
         XCTAssertEqual(hardware.btfoWrites, [1, 0, 1])
+    }
+
+    // MARK: - Another device owns the AirPods: review follow-ups
+
+    // Headset A is engaged; the user picks headset B, which an iPhone currently owns.
+    // A must be released, not left at btfo=1 with InputKeeper running behind B's "In Use" state.
+    func testSelectingAHeadsetOwnedElsewhereReleasesTheEngagedOne() {
+        let controller = makeController()
+        controller.isEnabled = true
+        waitUntil("A engaged") { controller.state == .activeHighStereo && controller.isKeeperHolding }
+
+        hardware.connectOtherHeadset(profile: .routedElsewhere)
+        controller.selectedOutputUID = "TEST:other"
+        waitUntil("A released, B waiting for the other device") {
+            controller.state == .waitingForOtherDevice && !self.keeper.isHolding && self.hardware.btfoWrites == [1, 0]
+        }
+        spin(0.2)
+        XCTAssertEqual(hardware.btfoWrites, [1, 0])
+        XCTAssertFalse(hardware.recordedEvents.contains { $0.hasPrefix("btfo@other") })
+        XCTAssertEqual(controller.state, .waitingForOtherDevice)
+        XCTAssertEqual(hardware.callsOnMainThread, [])
+    }
+
+    // An unreadable 'avcp' while waiting is not the route coming back: keep waiting, send nothing.
+    func testUnreadableProfileWhileWaitingKeepsWaiting() {
+        hardware.setRoutedElsewhere(true)
+        let controller = makeController()
+        controller.isEnabled = true
+        waitUntil("waiting for the other device") { controller.state == .waitingForOtherDevice }
+
+        hardware.setProfileReadable(false)
+        spin(0.3)
+        XCTAssertEqual(controller.state, .waitingForOtherDevice)
+        XCTAssertEqual(hardware.btfoWrites, [])
+
+        hardware.setRoutedElsewhere(false, notify: false)
+        hardware.setProfileReadable(true, notify: false)
+        waitUntil("engaged once 'avcp' reads 'tacl' again") {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+        XCTAssertEqual(hardware.callsOnMainThread, [])
+    }
+
+    // Engage starts in idle 24 kHz SCO; the route moves to another device during the settle sleep.
+    // The engine must read 'avcp' again before writing and send nothing. Reads are scripted:
+    // first read, post-settle read, then the pre-write read.
+    func testEngineRereadsTheRouteAfterTheIdleSCOSettle() {
+        hardware.setProfile(.sco, sampleRate: 24_000)
+        hardware.scriptedProfileReads = [
+            BluetoothAudioProfile.sco.rawValue,
+            BluetoothAudioProfile.routedElsewhere.rawValue,
+            BluetoothAudioProfile.routedElsewhere.rawValue
+        ]
+        let volume = StereoHFPVolumeController(hardware: hardware, config: Self.fastVolumeConfig)
+        let engine = HighStereoTransitionEngine(
+            hardware: hardware,
+            keeper: keeper,
+            volume: volume,
+            timing: Self.timing,
+            queue: DispatchQueue(label: "test.engine")
+        )
+        engine.noteRequest(generation: 1)
+
+        let done = expectation(description: "engage outcome")
+        engine.engage(
+            outputID: ScriptedHeadsetHardware.outputID,
+            inputID: ScriptedHeadsetHardware.inputID,
+            holdInput: true,
+            generation: 1
+        ) { outcome in
+            XCTAssertEqual(outcome, .routedElsewhere)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(hardware.btfoWrites, [])
+        XCTAssertFalse(keeper.isHolding)
+    }
+
+    // Battery Saver: the iPhone held the AirPods past the mic idle timeout. When they come back,
+    // Airband re-engages and must get a fresh idle window instead of releasing on the next tick.
+    func testBatterySaverStartsAFreshIdleWindowWhenTheAirPodsComeBack() {
+        let controller = makeController()
+        controller.applyPreset(.batterySaver)
+        controller.isEnabled = true
+        waitUntil("engaged") { controller.state == .activeHighStereo && controller.isKeeperHolding }
+        // Last mic use was 16 minutes ago (Battery Saver releases after 15).
+        controller.evaluateIdleState(now: Date().addingTimeInterval(-16 * 60), userIdleSeconds: 5, externalMicActive: true)
+
+        hardware.setRoutedElsewhere(true)
+        waitUntil("let go for the other device") {
+            controller.state == .waitingForOtherDevice && self.hardware.btfoWrites == [1, 0]
+        }
+        hardware.setRoutedElsewhere(false)
+        waitUntil("re-engaged") { controller.state == .activeHighStereo && controller.isKeeperHolding }
+
+        controller.evaluateIdleState(now: Date(), userIdleSeconds: 5, externalMicActive: false)
+        spin(0.2)
+        XCTAssertEqual(controller.state, .activeHighStereo)
+        XCTAssertEqual(hardware.btfoWrites, [1, 0, 1])
+    }
+
+    // While waiting for the route, a Bluetooth keyboard blocks Stereo HFP. Engaging isn't possible,
+    // so the 'hnet' recheck must stop instead of rescanning every interval, and re-arm afterwards.
+    func testWaitingForTheRouteStopsPollingWhileBlockedAndReArmsAfterwards() {
+        hardware.setRoutedElsewhere(true)
+        let controller = makeController()
+        controller.isEnabled = true
+        waitUntil("waiting for the other device") { controller.state == .waitingForOtherDevice }
+
+        hardware.setStereoHFPAllowed(false)
+        waitUntil("blocked by Bluetooth HID") {
+            if case .blockedByBluetoothHID = controller.state { return true }
+            return false
+        }
+        spin(0.2)
+        let before = hardware.discoveries
+        spin(0.6)
+        XCTAssertLessThanOrEqual(hardware.discoveries - before, 1, "kept rescanning for 'hnet' while blocked")
+
+        hardware.setStereoHFPAllowed(true)
+        waitUntil("waiting again") { controller.state == .waitingForOtherDevice }
+        hardware.setRoutedElsewhere(false, notify: false)
+        waitUntil("engaged once the route is back (recheck re-armed)") {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+        XCTAssertEqual(hardware.callsOnMainThread, [])
+    }
+
+    // Whether BTAudioHALPlugin latches btfo=0 written during 'hnet' is unverified. If it doesn't,
+    // the route comes back in 48 kHz SCO with btfo=1 still set, and Airband must adopt it rather
+    // than stick on "Switching…".
+    func testTakeoverAndReturnWhenBtfoWrittenDuringHnetIsNotLatched() {
+        hardware.latchesFormatWhileRoutedElsewhere = false
+        let controller = makeController()
+        controller.isEnabled = true
+        waitUntil("engaged") { controller.state == .activeHighStereo && controller.isKeeperHolding }
+
+        hardware.setRoutedElsewhere(true)
+        waitUntil("let go for the other device") {
+            controller.state == .waitingForOtherDevice && !self.keeper.isHolding && self.hardware.btfoWrites == [1, 0]
+        }
+        hardware.setRoutedElsewhere(false)
+        waitUntil("back in 48 kHz High Stereo", timeout: 5) {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.currentSampleRate, 48_000)
+        spin(0.2)
+        XCTAssertEqual(hardware.btfoWrites, [1, 0], "adopted without another btfo=1")
+
+        controller.isEnabled = false
+        waitUntil("adopted session released on disable") { self.hardware.btfoWrites == [1, 0, 0] }
+    }
+
+    // Fake fidelity: a delayed btfo=1 reconfigure that a later btfo=0 superseded must not decide
+    // the profile the route comes back in.
+    func testFakeDropsASupersededReconfigure() {
+        hardware.scoDelay = 0.2
+        hardware.setRoutedElsewhere(false)
+        hardware.setBluetoothFormat(ScriptedHeadsetHardware.outputID, format: BluetoothAudioProperty.formatStereoHFP)
+        hardware.setRoutedElsewhere(true, notify: false)
+        hardware.setBluetoothFormat(ScriptedHeadsetHardware.outputID, format: BluetoothAudioProperty.formatA2DP)
+        spin(0.35)
+        hardware.setRoutedElsewhere(false, notify: false)
+        XCTAssertEqual(hardware.profileName, "tacl")
+        XCTAssertEqual(hardware.currentSampleRate, 48_000)
     }
 }

@@ -233,8 +233,9 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         }
 
         // Another device owns the route: the write is accepted but 'avcp' stays 'hnet' until the
-        // route comes back, which would leave us waiting on 'tsco' indefinitely.
-        if profile == BluetoothAudioProfile.routedElsewhere.rawValue {
+        // route comes back, which would leave us waiting on 'tsco' indefinitely. Read 'avcp' again
+        // here: the idle-SCO handling above sleeps, and the route can move in the meantime.
+        if hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.routedElsewhere.rawValue {
             return .routedElsewhere
         }
 
