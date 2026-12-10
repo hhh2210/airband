@@ -324,7 +324,7 @@ final class AirbandController {
             deferReleaseWhilePlaying = true
             lastExternalMicActivityDate = Date()
         }
-        EventLog.shared.log("Applied preset: \(preset.rawValue)")
+        EventLog.shared.log("Applied preset: \(public: preset.rawValue)")
         notifyStateChange()
         if isEnabled {
             refreshDevices()
@@ -619,7 +619,7 @@ final class AirbandController {
                 guard let self else { return }
                 self.micPermissionRequestInFlight = false
                 self.micAuthStatus = self.micAuthorization()
-                EventLog.shared.log("Microphone permission \(granted ? "granted" : "denied")")
+                EventLog.shared.log("Microphone permission \(public: granted ? "granted" : "denied")")
                 if granted && self.isEnabled && self.prewarmMic && self.activeBtfoDeviceID != 0 && !self.engageInFlight {
                     self.startKeeperForCurrentDevice()
                 }
@@ -635,7 +635,7 @@ final class AirbandController {
                 try SMAppService.mainApp.unregister()
             }
             launchAtLogin = SMAppService.mainApp.status == .enabled
-            EventLog.shared.log("Launch at login \(launchAtLogin ? "enabled" : "disabled")")
+            EventLog.shared.log("Launch at login \(public: launchAtLogin ? "enabled" : "disabled")")
         } catch {
             launchAtLogin = SMAppService.mainApp.status == .enabled
             EventLog.shared.log("Launch at login update failed: \(error.localizedDescription)")
@@ -814,7 +814,7 @@ final class AirbandController {
         }
         if routedElsewhereDeviceID != 0 {
             if routedElsewhereDeviceID == outputID {
-                EventLog.shared.log("\(headset.name) is back on this Mac (\(headset.profileLabel))")
+                EventLog.shared.log("\(headset.name) is back on this Mac (\(public: headset.profileLabel))")
             }
             clearRoutedElsewhere()
         }
@@ -1151,7 +1151,7 @@ final class AirbandController {
             return
         }
 
-        EventLog.shared.log("Disengaging High Stereo HFP on device \(outputID) (\(reason))")
+        EventLog.shared.log("Disengaging High Stereo HFP on device \(outputID) (\(public: reason))")
         releasesInFlight += 1
         engine.release(outputID: outputID, inputID: inputID, reason: reason) { [weak self] in
             Self.onMain {
@@ -1301,7 +1301,7 @@ final class AirbandController {
         if lowStereoLoggedForGeneration != opGeneration {
             lowStereoLoggedForGeneration = opGeneration
             EventLog.shared.log(
-                "\(headset.name) settled in \(headset.formattedSampleRate) Low Stereo, not 48 kHz: BTAudioHALPlugin skips the High Stereo upgrade when output IO is running at btfo=1"
+                "\(headset.name) settled in \(public: headset.formattedSampleRate) Low Stereo, not 48 kHz: BTAudioHALPlugin skips the High Stereo upgrade when output IO is running at btfo=1"
                     + (lowStereoRecoveryUsed ? "; automatic recovery already used this session" : "")
             )
         }
@@ -1318,7 +1318,7 @@ final class AirbandController {
     private func fallBackToWaitingForPause(_ headset: BluetoothHeadsetDevice) {
         busyEngageFailedUIDs.insert(headset.outputUID)
         EventLog.shared.log(
-            "\(headset.name) landed in \(headset.formattedSampleRate) Low Stereo after btfo=1 while audio was playing; releasing and waiting for a pause before retrying"
+            "\(headset.name) landed in \(public: headset.formattedSampleRate) Low Stereo after btfo=1 while audio was playing; releasing and waiting for a pause before retrying"
         )
         disengage(reason: "engage while playing landed in 24 kHz")
         if headset.isOutputRunning {

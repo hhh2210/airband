@@ -223,7 +223,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
 
         // Smoothly fade Stereo HFP volume -> 0 before btfo=0 so A2DP handoff doesn't pop
         if isInSCO && isPlaying, !wasClamped, let startVol = currentVolume, startVol > 0.005 {
-            EventLog.shared.log(
+            EventLog.shared.log(publicText:
                 String(format: "[StereoHFP] Fading volume %.2f -> 0 before btfo=0 on device %u", startVol, outputDeviceID)
             )
             isFadedOut = true
@@ -313,7 +313,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         if vol >= config.minimumRestorableVolume {
             savedA2DPVolume = vol
         } else if let saved = savedA2DPVolume {
-            EventLog.shared.log(
+            EventLog.shared.log(publicText:
                 String(format: "[StereoHFP] Ignoring near-zero volume %.3f; keeping saved %.2f on device %u", vol, saved, deviceID)
             )
         }
@@ -368,7 +368,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
             restore.staleLevels = offTarget
             idleRestore = restore
             if !offTarget.isEmpty {
-                EventLog.shared.log(
+                EventLog.shared.log(publicText:
                     String(
                         format: "[StereoHFP] Idle entry: restoring volume %.2f over bluetoothd's cached HFP %@ on device %u",
                         restore.target, offTarget.map { String(format: "%.2f", $0) }.joined(separator: "/"), deviceID
@@ -396,7 +396,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
         } else {
             restore.userTookOver = true
             idleRestore = restore
-            EventLog.shared.log(
+            EventLog.shared.log(publicText:
                 String(format: "[StereoHFP] Idle entry: user changed volume to %.2f; no longer re-asserting %.2f",
                        readStableVolumeLocked(deviceID: deviceID) ?? -1, restore.target)
             )
@@ -526,7 +526,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
             return
         }
 
-        EventLog.shared.log(
+        EventLog.shared.log(publicText:
             String(format: "[StereoHFP] Fading volume 0 -> %.2f on device %u", targetVol, deviceID)
         )
 
@@ -601,7 +601,7 @@ final class StereoHFPVolumeController: @unchecked Sendable {
                 volume: targetVolume,
                 expectedProfile: BluetoothAudioProfile.a2dp.rawValue
             ) {
-                EventLog.shared.log(
+                EventLog.shared.log(publicText:
                     String(format: "[StereoHFP] Synced manual HFP volume %.2f to A2DP on device %u", targetVolume, deviceID)
                 )
             }

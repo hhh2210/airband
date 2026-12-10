@@ -91,7 +91,7 @@ enum SystemAudioVolume {
         }
 
         let target = min(max(preferredVolume ?? max(left, right), 0.0), 1.0)
-        EventLog.shared.log(
+        EventLog.shared.log(publicText:
             String(format: "[Balance] Re-centering L/R drift (L=%.2f R=%.2f -> %.2f)", left, right, target)
         )
         return setOutputVolume(

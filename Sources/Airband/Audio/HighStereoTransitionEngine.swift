@@ -319,7 +319,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
             sleep(timing.postInputIdleSettle)
         }
 
-        EventLog.shared.log("Releasing High Stereo on device \(outputID) (\(reason))")
+        EventLog.shared.log("Releasing High Stereo on device \(outputID) (\(public: reason))")
         hardware.setBluetoothFormat(outputID, format: BluetoothAudioProperty.formatA2DP)
 
         if waitForA2DP {
